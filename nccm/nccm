@@ -7,8 +7,8 @@ NCurses ssh Connection Manager (nccm) - Textual Edition
 This is a modernized version of the original nccm,
 migrated to the Textual TUI framework.
 
-It fixes the window resize issue and adds transparency
-while retaining the original's core logic.
+v2: Fixes focus handling to mimic the original nccm and
+    improves transparency.
 '''
 
 # Standard library imports:
@@ -34,9 +34,9 @@ from textual.containers import Vertical, Container
 from textual.reactive import var
 from textual.screen import ModalScreen
 from textual.widgets import Header, Footer, DataTable, Input, Static, Button
+from textual import events  # <<< CHANGE: Import events for on_key
 
 # --- Original Help Text (abbreviated) ---
-# Pulled from the original __doc__
 HELP_TEXT = """
 **nccm Controls**
 
@@ -210,8 +210,6 @@ class ConfigLoader:
         username = server.user
         if username == '<user>':
             # This is a bit of a hack to break out of Textual
-            # A cleaner way would be another ModalScreen, but this matches
-            # the original's behavior.
             self.app.clear()
             try:
                 username = input(f"Enter username for {server.address}: ")
@@ -274,7 +272,8 @@ class HelpScreen(ModalScreen):
     #help-container {
         width: 60;
         height: 17;
-        background: $surface;
+        /* <<< CHANGE: Make help background slightly translucent */
+        background: $surface 80%;
         border: solid $primary;
         padding: 1 2;
     }
@@ -305,12 +304,23 @@ class NccmApp(App):
     # --- CSS for Layout & Transparency ---
     CSS = """
     Screen {
-        /* This is the magic for transparency! */
+        /* This makes the *app* background transparent */
         background: transparent;
-        
-        /* Use vertical layout */
         layout: vertical;
     }
+
+    /* <<< CHANGE: Make all base widgets transparent too */
+    Header, Footer {
+        background: transparent;
+    }
+    DataTable {
+        background: transparent;
+    }
+    Input {
+        background: transparent;
+    }
+    /* End of change */
+
     Header {
         dock: top;
     }
@@ -318,8 +328,6 @@ class NccmApp(App):
         dock: bottom;
     }
     #conn-table {
-        /* This is the magic for resizing! */
-        /* '1fr' means "1 fraction", or "take up all remaining space" */
         height: 1fr;
         margin-top: 1;
     }
@@ -328,12 +336,11 @@ class NccmApp(App):
         margin: 0 1;
     }
     #conn-input {
-        margin-bottom: 1; /* Add space between the inputs */
+        margin-bottom: 1;
     }
     """
 
     # --- Key Bindings ---
-    #
     BINDINGS = [
         Binding("ctrl+q", "quit", "Quit"),
         Binding("ctrl+c", "quit", "Quit"),
@@ -353,11 +360,9 @@ class NccmApp(App):
     def __init__(self, cli_args: argparse.Namespace):
         super().__init__()
         self.cli_args = cli_args
-        # Load all config data before the app starts
         self.config_loader = ConfigLoader(self.cli_args)
         self.servers_list = self.config_loader.get_servers()
         self.initial_filter = " ".join(self.cli_args.filter_text) if self.cli_args.filter_text else ""
-        # This flag disables auto-connect after the first run
         self.auto_connect = self.cli_args.auto_connect
 
     def compose(self) -> ComposeResult:
@@ -374,14 +379,15 @@ class NccmApp(App):
         table.cursor_type = "row"
         table.add_columns("ID", "Friendly Name", "User", "Server", "Comment")
         
-        # Populate the table with data
         self.populate_table(self.initial_filter)
 
-        # Set initial filter and focus
         filter_input = self.query_one("#filter-input")
         if self.initial_filter:
             filter_input.value = self.initial_filter
-        filter_input.focus()
+        
+        # <<< CHANGE: Don't focus the input, let on_key handle it.
+        # Instead, focus the table by default.
+        self.query_one("#conn-table").focus()
 
     def populate_table(self, filter_text: str = ""):
         """Clears and re-populates the DataTable based on filter text."""
@@ -390,7 +396,6 @@ class NccmApp(App):
         
         filter_terms = filter_text.lower().split()
         
-        # This search logic mimics the original
         filtered_servers = []
         for server in self.servers_list:
             line_to_search = (
@@ -404,7 +409,6 @@ class NccmApp(App):
             if all(term in line_to_search for term in filter_terms):
                 filtered_servers.append(server)
 
-        # Add rows to table
         for server in filtered_servers:
             table.add_row(
                 str(server.original_id),
@@ -412,10 +416,9 @@ class NccmApp(App):
                 server.user,
                 server.address,
                 server.comment,
-                key=str(server.original_id) # Use original ID as the key
+                key=str(server.original_id) 
             )
         
-        # Auto-connect logic from original
         if self.auto_connect and len(filtered_servers) == 1:
             self.execute_connection(str(filtered_servers[0].original_id))
 
@@ -426,44 +429,77 @@ class NccmApp(App):
             command_info = self.config_loader.get_command_line(server_id)
             if command_info:
                 self.selected_command = command_info
-                self.exit() # <-- This quits the TUI
+                self.exit()
             else:
-                # Handle bad ID
                 self.query_one("#conn-input").value = "Invalid ID"
         except ValueError:
             self.query_one("#conn-input").value = "Invalid ID"
 
     # --- Event Handlers ---
 
+    # <<< CHANGE: Add on_key handler to route keys manually
+    async def on_key(self, event: events.Key) -> None:
+        """
+        Captures all key presses to replicate the original nccm focus behavior.
+        Typing always goes to the filter, arrows always move the list.
+        """
+        
+        conn_table = self.query_one("#conn-table")
+        filter_input = self.query_one("#filter-input")
+        conn_input = self.query_one("#conn-input")
+
+        # 1. Handle Navigation Keys
+        if event.key in ("up", "down", "page_up", "page_down", "home", "end"):
+            # ALWAYS route these to the table, even if an input is focused
+            await conn_table.handle_key(event)
+            event.stop() # Stop the input from processing the key
+            
+        # 2. Handle Printable Keys
+        elif event.is_printable:
+            # Route to filter input, UNLESS conn-input is focused
+            if self.focused is not conn_input:
+                filter_input.focus()
+                # Manually pass the key to the input
+                await filter_input.handle_key(event)
+                event.stop()
+
+        # 3. Handle Backspace
+        elif event.key == "backspace":
+            # Route to filter input, UNLESS conn-input is focused
+            if self.focused is not conn_input:
+                filter_input.focus()
+                await filter_input.handle_key(event)
+                event.stop()
+        
+        # 4. Handle Enter (Submit)
+        elif event.key == "enter":
+            if self.focused is conn_input and conn_input.value:
+                # Priority 1: Connect by ID
+                self.execute_connection(conn_input.value)
+            else:
+                # Priority 2: Connect by selection
+                if conn_table.row_count > 0:
+                    row_key = conn_table.get_row_key(conn_table.cursor_row)
+                    self.execute_connection(row_key.value)
+            event.stop()
+
     async def on_input_changed(self, event: Input.Changed) -> None:
         """Live-filter the table as the user types."""
         if event.input.id == "filter-input":
-            # We've changed the filter, so disable auto-connect for this session
             self.auto_connect = False 
             self.populate_table(event.value)
-            # Clear the Conn ID input
             self.query_one("#conn-input").value = ""
-
-    async def on_input_submitted(self, event: Input.Submitted) -> None:
-        """Handle 'Enter' key in either input box."""
-        # Priority 1: Connect by ID
-        if event.input.id == "conn-input" and event.value:
-            self.execute_connection(event.value)
-        # Priority 2: Connect by selection
-        elif event.input.id == "filter-input":
-            table = self.query_one(DataTable)
-            if table.row_count > 0:
-                row_key = table.get_row_key(table.cursor_row)
-                self.execute_connection(row_key.value)
-
+    
+    # <<< CHANGE: We no longer need on_input_submitted,
+    # as the new on_key handler now manages the 'Enter' key.
+    
     async def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        """Handle connecting when a row is selected (e.g., double-click)."""
+        """Handle connecting when a row is selected (e.g., mouse click)."""
         self.execute_connection(event.row_key.value)
 
     def action_sort(self, col_index: int) -> None:
         """Called by F1-F5 keys to sort the table."""
         table = self.query_one(DataTable)
-        # Toggle sort on the selected column
         table.sort(table.columns[col_index].label)
 
     def action_show_help(self) -> None:
@@ -472,12 +508,8 @@ class NccmApp(App):
 
 
 # --- Main Execution ---
-# This section ports the logic from the original `main` and `ParseArgs` functions
-#
-
 def parse_args() -> argparse.Namespace:
     """Parses command line arguments, identical to the original."""
-    #
     parser = argparse.ArgumentParser(
         description = 'nccm - NCurses ssh Connection Manager (Textual Edition)',
         epilog = 'Thank you for using nccm'
@@ -505,7 +537,6 @@ def parse_args() -> argparse.Namespace:
 
 def press_enter_to_continue(prompt_text: str):
     """Ports the PressEnterToCont function."""
-    #
     try:
         input(prompt_text)
     except EOFError:
@@ -560,39 +591,30 @@ def main():
     Re-implements the original main() while loop
     """
     cli_args = parse_args()
-    # This flag enables auto-connect on the *first* run
     cli_args.auto_connect = True
     
-    # This loop is from the original `main` function
     while True:
         app = NccmApp(cli_args)
         app.run()
         
-        # After the app.exit(), we check if a command was selected
         command_to_run = app.selected_command
         
         if command_to_run:
-            # Clear the screen and run the command
             run_ssh_command(command_to_run)
             
-            # Check if we should loop
             if app.config_loader.global_config.get('loop_nccm', False):
                 if command_to_run.get('prompt_user'):
                     press_enter_to_continue('\nPress Enter to return to nccm...')
                 
-                # Disable auto-connect for the next loop
                 cli_args.auto_connect = False
                 
-                # Pass the last filter text to the next loop
                 try:
-                    # This only works if the widget is still available
                     cli_args.filter_text = [app.query_one("#filter-input").value]
                 except Exception:
                     cli_args.filter_text = []
             else:
-                break # Not looping, exit
+                break
         else:
-            # User quit (Ctrl+Q) without selecting a command
             break
 
 if __name__ == "__main__":
